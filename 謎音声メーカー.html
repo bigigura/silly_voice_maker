@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>謎音声メーカー</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px;
+    background: #0A0017; color: #F6F7F8;
+    font-family: system-ui, "Noto Sans JP", sans-serif;
+  }
+  main { max-width: 760px; margin: auto; }
+  h1 { font-size: 1.45rem; margin: 0 0 8px; }
+  p { line-height: 1.65; }
+  .panel {
+    background: transparent; border: 1px solid #F6F7F8;
+    border-radius: 8px; padding: 18px; margin: 16px 0;
+  }
+  label { display: block; margin: 14px 0 6px; }
+  textarea {
+    width: 100%; min-height: 100px; resize: vertical;
+    border: 1px solid #F6F7F8; border-radius: 8px;
+    padding: 12px; background: transparent; color: inherit;
+    font: inherit; font-size: 1.1rem;
+  }
+  input[type=range] { 
+    appearance: none;
+    cursor: pointer;
+    height: 14px;
+    width: 100%;
+    background:transparent;
+    border: solid 1px #F6F7F8;
+    border-radius: 5px;
+    outline: 0;
+    &::-webkit-slider-thumb {
+      height: 25px;
+      width: 25px;
+      appearance: none;
+      background: #0A0017;
+      border: double 3px #F6F7F8;
+      border-radius: 5px;
+    }
+  }
+  button {
+    border: 1px solid #F6F7F8; border-radius: 8px;
+    padding: 11px 16px; margin: 10px 8px 0 0;
+    background: transparent; color: inherit; font-weight: 700;
+    cursor: pointer;
+  }
+  button:hover { background: #28163f; }
+  output { display: inline-block; min-width: 4em; }
+  .note { font-size: .92rem; opacity: .85; }
+  #status { min-height: 1.5em; }
+</style>
+</head>
+<body>
+<main>
+  <h1>謎音声メーカー</h1>
+  <p class="note">ひらがなを謎言語で読みます</p>
+
+  <section class="panel">
+    <label for="text">読み上げるひらがな</label>
+    <textarea id="text" spellcheck="false"></textarea>
+    <p class="note">対応文字：基本のひらがな、濁音・半濁音、拗音、ん、っ、長音。句読点や空白は短い休止になります。漢字や未対応の文字は読み上げません。</p>
+    <button id="speak">▶ 再生</button>
+    <button id="downloadWav">⬇ WAVで保存</button>
+    <button id="stop">■ 停止</button>
+    <p id="status" role="status" aria-live="polite"></p>
+  </section>
+
+  <section class="panel">
+    <label for="pitch">基本音程 <output id="pitchOut">180 Hz</output></label>
+    <input id="pitch" type="range" min="80" max="260" value="180">
+    <label for="speed">速さ <output id="speedOut">1.6</output></label>
+    <input id="speed" type="range" min="0.5" max="3.0" step="0.1" value="1.6">
+    <label for="volume">音量 <output id="volumeOut">35%</output></label>
+    <input id="volume" type="range" min="5" max="80" value="35">
+  </section>
+</main>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  let ctx = null;
+  let activeNodes = [];
+  let stopToken = 0;
+  let masterGain = null;
+  let recordDestination = null;
+  let mediaRecorder = null;
+  let recordedChunks = [];
+
+  // FNF風のゲームボイスをイメージした新しい5母音パッチ。
+  // 音程は「あ=ド・い=レ・う=ミ・え=ファ・お=ソ」の順に上がる。
+  // 波形・倍音構成・共鳴帯域は各母音の個性を残すため変更しない。
+  const vowels = {
+    a: { wave:'square', pitch:1.0000, harmonics:[1.00,0.34,0.12], formants:[
+      {frequency:760,q:2.2,gain:1.00},{frequency:1450,q:2.0,gain:0.62},{frequency:2650,q:2.5,gain:0.24}] },
+    i: { wave:'sawtooth', pitch:1.1225, harmonics:[0.78,0.48,0.22], formants:[
+      {frequency:320,q:2.4,gain:0.34},{frequency:2550,q:2.2,gain:1.00},{frequency:3900,q:2.6,gain:0.58}] },
+    u: { wave:'triangle', pitch:1.2599, harmonics:[1.00,0.18,0.06], formants:[
+      {frequency:300,q:2.0,gain:1.00},{frequency:880,q:2.3,gain:0.82},{frequency:2050,q:2.5,gain:0.16}] },
+    e: { wave:'sawtooth', pitch:1.3348, harmonics:[0.72,0.22,0.42], formants:[
+      {frequency:520,q:2.1,gain:0.72},{frequency:2050,q:2.3,gain:1.00},{frequency:3050,q:2.5,gain:0.38}] },
+    o: { wave:'square', pitch:1.4983, harmonics:[0.92,0.12,0.32], formants:[
+      {frequency:430,q:2.0,gain:1.00},{frequency:820,q:2.2,gain:0.92},{frequency:2380,q:2.7,gain:0.20}] }
+  };
+
+  // 各かなを「子音の種類・母音」に分解する。母音単独は consonant=null。
+  const rows = {
+    'あいうえお': ['a','i','u','e','o'],
+    'かきくけこ': ['k','k','k','k','k'],
+    'がぎぐげご': ['g','g','g','g','g'],
+    'さしすせそ': ['s','sh','s','s','s'],
+    'ざじずぜぞ': ['z','j','z','z','z'],
+    'たちつてと': ['t','ch','ts','t','t'],
+    'だぢづでど': ['d','j','z','d','d'],
+    'なにぬねの': ['n','ny','n','n','n'],
+    'はひふへほ': ['h','hy','f','h','h'],
+    'ばびぶべぼ': ['b','b','b','b','b'],
+    'ぱぴぷぺぽ': ['p','p','p','p','p'],
+    'まみむめも': ['m','my','m','m','m'],
+    'や　ゆ　よ': ['y',null,'y',null,'y'],
+    'らりるれろ': ['r','ry','r','r','r'],
+    'わ　　を': ['w',null,null,null,'w']
+  };
+  const vowelsInOrder = ['a','i','u','e','o'];
+  const kana = {};
+  for (const [row, cons] of Object.entries(rows)) {
+    const chars = [...row];
+    chars.forEach((ch, i) => { if (ch !== '　') kana[ch] = { consonant: cons[i], vowel: vowelsInOrder[i] }; });
+  }
+  kana['ん'] = { nasal: true };
+
+  // 拗音。子音を独立した調音成分として扱い、後ろに母音を接続する。
+  const yoonRows = {
+    'き': 'k', 'ぎ': 'g', 'し': 'sh', 'じ': 'j', 'ち': 'ch', 'ぢ': 'j',
+    'に': 'ny', 'ひ': 'hy', 'び': 'b', 'ぴ': 'p', 'み': 'my', 'り': 'ry'
+  };
+  const yoon = {};
+  for (const [base, c] of Object.entries(yoonRows)) {
+    yoon[base+'ゃ'] = { consonant: c, vowel: 'a' };
+    yoon[base+'ゅ'] = { consonant: c, vowel: 'u' };
+    yoon[base+'ょ'] = { consonant: c, vowel: 'o' };
+  }
+
+  function updateLabels() {
+    $('pitchOut').textContent = $('pitch').value + ' Hz';
+    $('speedOut').textContent = Number($('speed').value).toFixed(1);
+    $('volumeOut').textContent = $('volume').value + '%';
+  }
+  ['pitch','speed','volume'].forEach(id => $(id).addEventListener('input', updateLabels));
+  updateLabels();
+
+  function track(node) { activeNodes.push(node); return node; }
+
+  function setupAudio() {
+    if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
+    if (!masterGain) {
+      masterGain = ctx.createGain();
+      masterGain.gain.value = 1;
+      masterGain.connect(ctx.destination);
+      recordDestination = ctx.createMediaStreamDestination();
+      masterGain.connect(recordDestination);
+    }
+  }
+
+  function stop() {
+    stopToken++;
+    for (const node of activeNodes) {
+      try { if (typeof node.stop === 'function') node.stop(); } catch (_) {}
+      try { node.disconnect(); } catch (_) {}
+    }
+    activeNodes = [];
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      try { mediaRecorder.stop(); } catch (_) {}
+    }
+    $('status').textContent = '停止しました。';
+  }
+
+  function parseText(text) {
+    const chars = [...text.normalize('NFC')];
+    const out = [];
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i];
+      if (/\s|[、。，．！？!?.,]/.test(ch)) { out.push({ pause: (ch === '、' || ch === ',' || /\s/.test(ch)) ? 0.16 : 0.30 }); continue; }
+      if (ch === 'っ') { out.push({ smallTsu: true }); continue; }
+      if (ch === 'ー') { out.push({ long: true }); continue; }
+      const pair = ch + (chars[i+1] || '');
+      if (yoon[pair]) { out.push({ ...yoon[pair], kana: pair }); i++; continue; }
+      if (kana[ch]) { out.push({ ...kana[ch], kana: ch }); continue; }
+      out.push({ unsupported: ch, pause: 0.08 });
+    }
+    return out;
+  }
+
+  function makeNoiseBuffer(duration) {
+    const length = Math.max(1, Math.ceil(ctx.sampleRate * duration));
+    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    // ノイズは録音素材ではなく、毎回プログラム内で生成
+    for (let i = 0; i < length; i++) data[i] = (Math.random() * 2 - 1) * (0.75 + 0.25 * Math.sin(i * 0.017));
+    return buffer;
+  }
+
+  function addNoise(start, duration, volume, highpass, lowpass, peak, attack=0.003) {
+    const src = track(ctx.createBufferSource());
+    const hp = track(ctx.createBiquadFilter());
+    const lp = track(ctx.createBiquadFilter());
+    const amp = track(ctx.createGain());
+    src.buffer = makeNoiseBuffer(duration + 0.01);
+    hp.type = 'highpass'; hp.frequency.setValueAtTime(highpass, start); hp.Q.value = 0.7;
+    lp.type = 'lowpass'; lp.frequency.setValueAtTime(lowpass, start); lp.Q.value = 0.7;
+    amp.gain.setValueAtTime(0.0001, start);
+    amp.gain.linearRampToValueAtTime(volume * peak, start + Math.min(attack, duration * 0.4));
+    amp.gain.setValueAtTime(volume * peak, Math.max(start + attack, start + duration * 0.55));
+    amp.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+    src.connect(hp); hp.connect(lp); lp.connect(amp); amp.connect(masterGain);
+    src.start(start); src.stop(start + duration + 0.005);
+  }
+
+  // 有声子音・鼻音用の低い周期音。母音本体とは別の短い音源。
+  function addVoicedOnset(start, duration, volume, basePitch, center, peak, nasal=false) {
+    const bus = track(ctx.createGain());
+    const filter = track(ctx.createBiquadFilter());
+    const amp = track(ctx.createGain());
+    filter.type = 'bandpass'; filter.frequency.setValueAtTime(center, start); filter.Q.setValueAtTime(nasal ? 2.4 : 1.1, start);
+    const count = nasal ? 12 : 9;
+    let sum = 0;
+    for (let n = 1; n <= count; n++) sum += 1 / n;
+    for (let n = 1; n <= count; n++) {
+      const osc = track(ctx.createOscillator());
+      const g = track(ctx.createGain());
+      osc.type = 'sine'; osc.frequency.setValueAtTime(basePitch * n, start);
+      g.gain.setValueAtTime((1 / n) / sum, start);
+      osc.connect(g); g.connect(bus); osc.start(start); osc.stop(start + duration + 0.005);
+    }
+    amp.gain.setValueAtTime(0.0001, start);
+    amp.gain.linearRampToValueAtTime(volume * peak, start + Math.min(0.008, duration * 0.4));
+    amp.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+    bus.connect(filter); filter.connect(amp); amp.connect(masterGain);
+  }
+
+  // FNF風：子音もノイズ中心ではなく、短い電子ボイス（ピッチ付きチップ音）として生成。
+  // 子音ごとに波形・音程・音程変化・共鳴帯域・倍音構成を変えて聞き分けやすくする。
+  const consonantSpec = {
+    k:{lead:.070,wave:'square',ratio:1.55,bend:1.42,formant:1450,q:1.2,peak:.30,harm:[1,.28,.10],attack:.003},
+    g:{lead:.068,wave:'sawtooth',ratio:.82,bend:.72,formant:620,q:2.0,peak:.31,harm:[1,.52,.18],attack:.012},
+    t:{lead:.062,wave:'square',ratio:2.05,bend:1.18,formant:3100,q:1.4,peak:.29,harm:[1,.18,.08],attack:.0015},
+    d:{lead:.064,wave:'triangle',ratio:.92,bend:1.10,formant:1050,q:1.7,peak:.30,harm:[1,.36,.12],attack:.009},
+    p:{lead:.072,wave:'square',ratio:.62,bend:.58,formant:420,q:1.3,peak:.34,harm:[1,.15,.04],attack:.0015},
+    b:{lead:.068,wave:'sawtooth',ratio:.70,bend:.88,formant:520,q:2.2,peak:.32,harm:[1,.45,.20],attack:.010},
+
+    s:{lead:.115,wave:'sawtooth',ratio:2.35,bend:1.72,formant:5600,q:1.0,peak:.25,harm:[1,.55,.25],attack:.004},
+    sh:{lead:.112,wave:'square',ratio:1.72,bend:.82,formant:2200,q:2.1,peak:.28,harm:[1,.22,.08],attack:.006},
+    z:{lead:.105,wave:'sawtooth',ratio:1.42,bend:1.20,formant:3900,q:1.3,peak:.27,harm:[1,.55,.24],attack:.012},
+    j:{lead:.105,wave:'triangle',ratio:1.12,bend:.68,formant:1250,q:2.4,peak:.31,harm:[1,.32,.12],attack:.008},
+    ch:{lead:.108,wave:'square',ratio:1.88,bend:1.36,formant:2600,q:1.7,peak:.30,harm:[1,.24,.09],attack:.002},
+    ts:{lead:.108,wave:'sawtooth',ratio:2.55,bend:1.12,formant:4800,q:1.2,peak:.27,harm:[1,.62,.30],attack:.0015},
+    h:{lead:.095,wave:'triangle',ratio:1.18,bend:.62,formant:900,q:.9,peak:.22,harm:[1,.10,.03],attack:.015},
+    hy:{lead:.098,wave:'sawtooth',ratio:1.62,bend:1.30,formant:1700,q:1.5,peak:.25,harm:[1,.34,.14],attack:.009},
+    f:{lead:.102,wave:'square',ratio:.52,bend:.92,formant:520,q:1.0,peak:.27,harm:[1,.08,.02],attack:.005},
+
+    n:{lead:.072,wave:'triangle',ratio:.72,bend:1.03,formant:720,q:2.8,peak:.34,harm:[1,.48,.16],attack:.014},
+    ny:{lead:.073,wave:'sawtooth',ratio:1.18,bend:1.34,formant:1480,q:2.0,peak:.31,harm:[1,.42,.18],attack:.010},
+    m:{lead:.078,wave:'triangle',ratio:.54,bend:.90,formant:430,q:3.0,peak:.36,harm:[1,.30,.10],attack:.018},
+    my:{lead:.075,wave:'square',ratio:1.02,bend:1.22,formant:1080,q:2.3,peak:.32,harm:[1,.28,.12],attack:.012},
+
+    y:{lead:.068,wave:'sawtooth',ratio:1.28,bend:2.15,formant:1850,q:1.1,peak:.29,harm:[1,.42,.20],attack:.004},
+    w:{lead:.070,wave:'triangle',ratio:.58,bend:1.75,formant:820,q:1.4,peak:.30,harm:[1,.24,.08],attack:.007},
+    r:{lead:.045,wave:'square',ratio:1.48,bend:.76,formant:1650,q:2.5,peak:.34,harm:[1,.22,.08],attack:.0015},
+    ry:{lead:.046,wave:'sawtooth',ratio:1.82,bend:1.08,formant:2250,q:2.0,peak:.32,harm:[1,.38,.16],attack:.0015}
+  };
+
+  function addConsonant(c, start, volume, basePitch, forcedLong=false, speed=1) {
+    const spec = consonantSpec[c];
+    if (!spec) return 0;
+    const baseLead = forcedLong ? Math.min(spec.lead * 1.7, 0.17) : spec.lead;
+    const lead = baseLead / speed;
+    const bus = track(ctx.createGain());
+    const filter = track(ctx.createBiquadFilter());
+    const amp = track(ctx.createGain());
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(spec.formant, start);
+    filter.Q.setValueAtTime(spec.q, start);
+
+    const fundamental = Math.max(55, basePitch * spec.ratio);
+    const harmonics = spec.harm;
+    const bendTime = Math.min(lead * .82, .060);
+    harmonics.forEach((weight, index) => {
+      const osc = track(ctx.createOscillator());
+      const partial = track(ctx.createGain());
+      const mult = index + 1;
+      osc.type = spec.wave;
+      osc.frequency.setValueAtTime(fundamental * mult, start);
+      osc.frequency.exponentialRampToValueAtTime(
+        Math.max(40, fundamental * mult * spec.bend), start + bendTime
+      );
+      partial.gain.setValueAtTime(weight, start);
+      osc.connect(partial); partial.connect(bus);
+      osc.start(start); osc.stop(start + lead + .008);
+    });
+
+    amp.gain.setValueAtTime(.0001, start);
+    amp.gain.linearRampToValueAtTime(volume * spec.peak, start + Math.min(spec.attack, lead * .45));
+    amp.gain.setValueAtTime(volume * spec.peak * .82, start + lead * .48);
+    amp.gain.exponentialRampToValueAtTime(.0001, start + lead);
+    bus.connect(filter); filter.connect(amp); amp.connect(masterGain);
+
+    // 破裂音だけ、短いクリックを薄く重ねてアタックの違いを残す
+    if (['k','g','t','d','p','b'].includes(c)) {
+      const clickFreq = spec.formant;
+      const click = track(ctx.createOscillator());
+      const clickGain = track(ctx.createGain());
+      click.type = 'square';
+      click.frequency.setValueAtTime(clickFreq, start + lead * .68);
+      click.frequency.exponentialRampToValueAtTime(Math.max(90, clickFreq * .42), start + lead * .68 + .009);
+      clickGain.gain.setValueAtTime(.0001, start + lead * .68);
+      clickGain.gain.linearRampToValueAtTime(volume * .075, start + lead * .68 + .001);
+      clickGain.gain.exponentialRampToValueAtTime(.0001, start + lead * .68 + .012);
+      click.connect(clickGain); clickGain.connect(masterGain);
+      click.start(start + lead * .68); click.stop(start + lead * .68 + .014);
+    }
+    return baseLead;
+  }
+
+  function playVowel(vowel, start, duration, volume, basePitch) {
+    const patch = vowels[vowel];
+    const sourceBus = track(ctx.createGain());
+    const fundamental = basePitch * patch.pitch;
+    const ratios = [1, 2, 3];
+    patch.harmonics.forEach((weight, index) => {
+      const osc = track(ctx.createOscillator());
+      const amp = track(ctx.createGain());
+      osc.type = patch.wave;
+      osc.frequency.setValueAtTime(fundamental * ratios[index], start);
+      // ゲームボイスらしい短い音程の動き
+      const bend = vowel === 'i' ? 1.035 : vowel === 'u' ? 0.975 : 1.015;
+      osc.frequency.exponentialRampToValueAtTime(fundamental * ratios[index] * bend, start + Math.min(0.045, duration * 0.35));
+      amp.gain.setValueAtTime(weight, start);
+      osc.connect(amp); amp.connect(sourceBus);
+      osc.start(start); osc.stop(start + duration + 0.025);
+    });
+
+    const mixer = track(ctx.createGain());
+    const lowpass = track(ctx.createBiquadFilter());
+    lowpass.type = 'lowpass'; lowpass.frequency.setValueAtTime(vowel === 'i' ? 8500 : 6200, start); lowpass.Q.value = 0.65;
+    patch.formants.forEach(f => {
+      const filter = track(ctx.createBiquadFilter());
+      const branch = track(ctx.createGain());
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(f.frequency, start);
+      filter.Q.setValueAtTime(f.q, start);
+      branch.gain.setValueAtTime(f.gain, start);
+      sourceBus.connect(filter); filter.connect(branch); branch.connect(mixer);
+    });
+    mixer.connect(lowpass);
+    const amp = track(ctx.createGain());
+    const attack = Math.min(0.008, duration * 0.16);
+    const release = Math.min(0.035, duration * 0.28);
+    const peak = volume * 0.78;
+    amp.gain.setValueAtTime(0.0001, start);
+    amp.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak), start + attack);
+    amp.gain.setValueAtTime(peak, Math.max(start + attack, start + duration - release));
+    amp.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+    lowpass.connect(amp); amp.connect(masterGain);
+  }
+
+  function playNasalN(start, duration, volume, basePitch) {
+    // ん：独立した鼻音。次の子音の調音位置に合わせた完全な同化は今後の拡張対象。
+    addVoicedOnset(start, Math.min(duration,0.115), volume, basePitch, 560, 0.36, true);
+  }
+
+  async function speak(saveWav=false) {
+    stop(); const token=stopToken; const text=$('text').value;
+    if (!text.trim()) { $('status').textContent='ひらがなを入力してください。'; return; }
+    setupAudio(); await ctx.resume();
+    if (token!==stopToken) return;
+    if (saveWav) {
+      if (!window.MediaRecorder || !recordDestination) { $('status').textContent='このブラウザでは音声の保存に対応していません。'; return; }
+      recordedChunks = [];
+      let options = {};
+      if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) options.mimeType = 'audio/webm;codecs=opus';
+      mediaRecorder = new MediaRecorder(recordDestination.stream, options);
+      mediaRecorder.ondataavailable = e => { if (e.data && e.data.size) recordedChunks.push(e.data); };
+      mediaRecorder.onstop = async () => {
+        try {
+          const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
+          const decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+          const wav = audioBufferToWav(decoded);
+          const url = URL.createObjectURL(wav);
+          const a = document.createElement('a');
+          a.href = url; a.download = 'synthesized-voice.wav';
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 30000);
+          $('status').textContent = 'WAVファイルをダウンロードしました。';
+        } catch (err) {
+          console.error(err); $('status').textContent='WAVへの変換に失敗しました。もう一度お試しください。';
+        }
+      };
+      mediaRecorder.start();
+    }
+    const items=parseText(text); const speed=Number($('speed').value);
+    const volume=Number($('volume').value)/100, pitch=Number($('pitch').value);
+    let time=ctx.currentTime+0.07, unsupported=0, lastVowel=null;
+    for (let i=0;i<items.length;i++) {
+      if (token!==stopToken) return;
+      const item=items[i];
+      if (item.pause) { time+=item.pause/speed; continue; }
+      if (item.smallTsu) {
+        const next=items[i+1]; const nextLead=next && next.consonant && consonantSpec[next.consonant] ? consonantSpec[next.consonant].lead : 0.07;
+        time+=Math.max(0.045,nextLead*0.75)/speed; continue;
+      }
+      if (item.long) { if (lastVowel) { const d=0.16/speed; playVowel(lastVowel,time,d,volume,pitch); time+=d; } continue; }
+      if (item.nasal) { const d=0.13/speed; playNasalN(time,d,volume,pitch); time+=d; lastVowel=null; continue; }
+      if (item.vowel) {
+        const consonantLead=item.consonant ? addConsonant(item.consonant,time,volume,pitch,false,speed) : 0;
+        const lead=consonantLead/speed;
+        const totalDuration=0.19/speed;
+        const vowelDuration=Math.max(0.055,totalDuration-lead);
+        playVowel(item.vowel,time+lead,vowelDuration,volume,pitch);
+        time+=Math.max(totalDuration,lead+vowelDuration);
+        lastVowel=item.vowel;
+      } else if (item.unsupported) { unsupported++; time+=item.pause/speed; }
+    }
+    $('status').textContent=unsupported ? `再生中です。未対応文字 ${unsupported} 文字は読み飛ばします。` : '再生中です。';
+    const wait=Math.max(0,(time-ctx.currentTime)*1000);
+    window.setTimeout(()=>{
+      if(token===stopToken) {
+        if (saveWav && mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+        else $('status').textContent='再生が終わりました。';
+      }
+    },wait+180);
+  }
+  function audioBufferToWav(buffer) {
+    const channels = buffer.numberOfChannels;
+    const sampleRate = buffer.sampleRate;
+    const frames = buffer.length;
+    const bytesPerSample = 2;
+    const dataSize = frames * channels * bytesPerSample;
+    const out = new ArrayBuffer(44 + dataSize);
+    const view = new DataView(out);
+    const writeString = (offset, value) => { for (let i=0; i<value.length; i++) view.setUint8(offset+i, value.charCodeAt(i)); };
+    writeString(0,'RIFF'); view.setUint32(4,36+dataSize,true); writeString(8,'WAVE');
+    writeString(12,'fmt '); view.setUint32(16,16,true); view.setUint16(20,1,true);
+    view.setUint16(22,channels,true); view.setUint32(24,sampleRate,true);
+    view.setUint32(28,sampleRate*channels*bytesPerSample,true);
+    view.setUint16(32,channels*bytesPerSample,true); view.setUint16(34,16,true);
+    writeString(36,'data'); view.setUint32(40,dataSize,true);
+    const channelData = Array.from({length:channels},(_,i)=>buffer.getChannelData(i));
+    let offset=44;
+    for (let frame=0; frame<frames; frame++) {
+      for (let ch=0; ch<channels; ch++) {
+        const sample = Math.max(-1,Math.min(1,channelData[ch][frame]));
+        view.setInt16(offset, sample < 0 ? sample*0x8000 : sample*0x7fff, true);
+        offset += 2;
+      }
+    }
+    return new Blob([out],{type:'audio/wav'});
+  }
+
+  $('speak').addEventListener('click',()=>speak(false));
+  $('downloadWav').addEventListener('click',()=>speak(true));
+  $('stop').addEventListener('click',stop);
+})();
+
+</script>
+</body>
+</html>
